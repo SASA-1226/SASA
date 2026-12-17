@@ -1,0 +1,105 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Cairo', sans-serif;
+    --font-sans: 'IBM Plex Sans Arabic', sans-serif;
+    --font-mono: 'JetBrains Mono', monospace;
+    --sasa-accent: #2563eb;
+    --sasa-accent-hover: #3b82f6;
+    --sasa-accent-soft: rgba(37, 99, 235, 0.14);
+  }
+
+  html[data-accent="cobalt"] {
+    --sasa-accent: #2563eb;
+    --sasa-accent-hover: #3b82f6;
+    --sasa-accent-soft: rgba(37, 99, 235, 0.14);
+  }
+
+  html[data-accent="emerald"] {
+    --sasa-accent: #059669;
+    --sasa-accent-hover: #10b981;
+    --sasa-accent-soft: rgba(5, 150, 105, 0.14);
+  }
+
+  html[data-accent="violet"] {
+    --sasa-accent: #7c3aed;
+    --sasa-accent-hover: #8b5cf6;
+    --sasa-accent-soft: rgba(124, 58, 237, 0.14);
+  }
+
+  html[data-accent="amber"] {
+    --sasa-accent: #d97706;
+    --sasa-accent-hover: #f59e0b;
+    --sasa-accent-soft: rgba(217, 119, 6, 0.14);
+  }
+
+  html[data-accent="rose"] {
+    --sasa-accent: #e11d48;
+    --sasa-accent-hover: #f43f5e;
+    --sasa-accent-soft: rgba(225, 29, 72, 0.14);
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  body, aside, header, main {
+    transition: background-color 260ms ease, border-color 260ms ease, color 200ms ease;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.sasa-accent-bg {
+  background-color: var(--sasa-accent) !important;
+}
+.sasa-accent-bg:hover {
+  background-color: var(--sasa-accent-hover) !important;
+}
+.sasa-accent-soft {
+  background-color: var(--sasa-accent-soft) !important;
+  color: var(--sasa-accent) !important;
+}
+.sasa-accent-text {
+  color: var(--sasa-accent) !important;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom clean scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

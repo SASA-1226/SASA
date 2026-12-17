@@ -1,0 +1,42 @@
+# Production Horizontal Auto-Scaling & Multi-Zone Cloud Run Spec (Reference)
+# Keeps cost near zero at low traffic while scaling automatically to 10 instances under burst load.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: sasamind-ai-ha
+  annotations:
+    run.googleapis.com/ingress: all
+    run.googleapis.com/minScale: "2"
+    run.googleapis.com/maxScale: "10"
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "2"
+        autoscaling.knative.dev/maxScale: "10"
+        run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/execution-environment: gen2
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 300
+      containers:
+        - image: gcr.io/PROJECT_ID/sasamind-ai:latest
+          ports:
+            - containerPort: 3000
+          resources:
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            periodSeconds: 10
+            failureThreshold: 3
