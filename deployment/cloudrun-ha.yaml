@@ -1,19 +1,17 @@
-# Production Horizontal Auto-Scaling & Multi-Zone Cloud Run Spec (Reference)
-# Keeps cost near zero at low traffic while scaling automatically to 10 instances under burst load.
-apiVersion: serving.knative.dev/v1
+﻿apiVersion: serving.knative.dev/v1
 kind: Service
 metadata:
   name: sasamind-ai-ha
   annotations:
     run.googleapis.com/ingress: all
-    run.googleapis.com/minScale: "2"
-    run.googleapis.com/maxScale: "10"
 spec:
   template:
     metadata:
       annotations:
-        autoscaling.knative.dev/minScale: "2"
-        autoscaling.knative.dev/maxScale: "10"
+        # For zero-cost idle: set minScale to "0". For campaign/high traffic set "1" or "2".
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "20"
+        autoscaling.knative.dev/target: "60"
         run.googleapis.com/cpu-throttling: "false"
         run.googleapis.com/execution-environment: gen2
     spec:
@@ -23,20 +21,30 @@ spec:
         - image: gcr.io/PROJECT_ID/sasamind-ai:latest
           ports:
             - containerPort: 3000
+          env:
+            - name: SASA_MAX_CONCURRENCY
+              value: "100"
+            - name: SASA_MAX_QUEUE
+              value: "400"
+            - name: SASA_GEMINI_MAX_CONCURRENCY
+              value: "16"
+            # Emergency only (set to "1" during extreme spikes):
+            # - name: SASA_HIGH_TRAFFIC_MODE
+            #   value: "1"
           resources:
             limits:
-              cpu: "2"
-              memory: "2Gi"
+              cpu: "1"
+              memory: "1Gi"
           startupProbe:
             httpGet:
               path: /api/health
               port: 3000
-            initialDelaySeconds: 2
+            initialDelaySeconds: 5
             periodSeconds: 5
-            failureThreshold: 3
+            failureThreshold: 6
           livenessProbe:
             httpGet:
               path: /api/health
               port: 3000
-            periodSeconds: 10
+            periodSeconds: 15
             failureThreshold: 3

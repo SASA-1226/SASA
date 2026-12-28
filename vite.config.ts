@@ -6,6 +6,21 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    build: {
+      chunkSizeWarningLimit: 1200,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return;
+            if (id.includes('react-dom') || id.includes('/react/') || id.includes('\\react\\')) return 'vendor-react';
+            if (id.includes('recharts')) return 'vendor-recharts';
+            if (id.includes('html2canvas') || id.includes('jspdf') || id.includes('dompurify')) return 'vendor-export';
+            if (id.includes('firebase')) return 'vendor-firebase';
+            if (id.includes('@google/genai')) return 'vendor-genai';
+          },
+        },
+      },
+    },
     plugins: [
       react(),
       tailwindcss(),

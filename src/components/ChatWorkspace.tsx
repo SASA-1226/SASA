@@ -1643,29 +1643,47 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       let streamHadError = false;
       let finalErrorMessage = '';
 
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      const maxAttempts = 3;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         accumulatedText = '';
         accumulatedThoughts = '';
         streamHadError = false;
         finalErrorMessage = '';
 
-        const response = await fetch('/api/chat/stream', {
-          method: 'POST',
-          credentials: 'include',
-          headers: chatHeaders,
-          signal: controller.signal,
-          body: streamPayload,
-        });
-
-        if (!response.ok || !response.body) {
-          if ((response.status === 503 || response.status === 429) && attempt === 0) {
-            updateAssistantMsg({
-              statusLabel: 'جاري التحويل تلقائياً إلى خادم ونموذج بديل مستقر...',
-            });
-            await new Promise((r) => setTimeout(r, 900));
+        let response: Response;
+        try {
+          response = await fetch('/api/chat/stream', {
+            method: 'POST',
+            credentials: 'include',
+            headers: chatHeaders,
+            signal: controller.signal,
+            body: streamPayload,
+          });
+        } catch (networkErr) {
+          if (attempt < maxAttempts - 1) {
+            updateAssistantMsg({ statusLabel: 'مشكلة مؤقتة في الاتصال بسبب ضغط الزيارات... جارٍ إعادة المحاولة.' });
+            await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
             continue;
           }
-          throw new Error('تعذر الاتصال بخادم صاصا.');
+          throw networkErr;
+        }
+
+        if (!response.ok || !response.body) {
+          if ((response.status === 503 || response.status === 429 || response.status === 504) && attempt < maxAttempts - 1) {
+            const retryAfter = Number(response.headers.get('Retry-After') || '0');
+            const waitMs = retryAfter > 0 ? retryAfter * 1000 : (1200 * (attempt + 1) + Math.floor(Math.random() * 500));
+            updateAssistantMsg({
+              statusLabel: 'ضغط زيارات مرتفع حالياً... جارٍ إعادة المحاولة تلقائياً.',
+            });
+            await new Promise((r) => setTimeout(r, waitMs));
+            continue;
+          }
+          let serverMsg = 'تعذر الاتصال بخادم ساسا حالياً بسبب ضغط الزيارات. جرّب مرة أخرى بعد لحظات.';
+          try {
+            const errJson = await response.clone().json();
+            if (errJson?.error) serverMsg = String(errJson.error);
+          } catch {}
+          throw new Error(serverMsg);
         }
 
         const reader = response.body.getReader();
