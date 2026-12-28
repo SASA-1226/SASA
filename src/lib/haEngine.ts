@@ -158,9 +158,11 @@ const haState: HaRuntimeState = (globalHa.__sasaHaState ??= {
   lastScaleAt: Date.now(),
   rrIndex: 0,
   inFlight: 0,
-  maxConcurrency: 500,
+  // Conservative defaults for a single Node process serving external AI calls.
+  // Prevents event-loop starvation and upstream API stampedes during visit spikes.
+  maxConcurrency: Number(process.env.SASA_MAX_CONCURRENCY || 120),
   queue: [] as HaRuntimeState['queue'],
-  maxQueueDepth: 2000,
+  maxQueueDepth: Number(process.env.SASA_MAX_QUEUE || 600),
   shedRequestsCount: 0,
   deduplicatedRequestsCount: 0,
   latencies: [] as number[],
@@ -928,4 +930,68 @@ export async function runHaChaosTestSuite(baseUrl: string): Promise<HaChaosRepor
     measuredAvailabilityAfterFaults: finalSnap.measuredAvailabilityPercent,
     scenarios,
   };
+}
+
+/**
+ * Gemini API concurrency gate.
+ * Prevents visit spikes from stampeding the upstream Gemini key and causing
+ * cascading 429/503 failures. Requests beyond the limit wait briefly, then fail
+ * with a friendly overload signal instead of hammering the provider.
+ */
+const geminiGate = {
+  inFlight: 0,
+  max: Number(process.env.SASA_GEMINI_MAX_CONCURRENCY || 18),
+  waiters: [] as Array<() => void>,
+};
+
+export async function acquireGeminiSlot(timeoutMs = 12_000): Promise<() => void> {
+  if (geminiGate.inFlight < geminiGate.max) {
+    geminiGate.inFlight += 1;
+    return releaseGeminiSlot;
+  }
+  const waited = await new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      const idx = geminiGate.waiters.indexOf(onWake);
+      if (idx >= 0) geminiGate.waiters.splice(idx, 1);
+      resolve(false);
+    }, timeoutMs);
+    const onWake = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    geminiGate.waiters.push(onWake);
+  });
+  if (!waited) {
+    throw new Error('GEMINI_OVERLOAD');
+  }
+  geminiGate.inFlight += 1;
+  return releaseGeminiSlot;
+}
+
+function releaseGeminiSlot(): void {
+  geminiGate.inFlight = Math.max(0, geminiGate.inFlight - 1);
+  const next = geminiGate.waiters.shift();
+  if (next) next();
+}
+
+export function getGeminiGateSnapshot() {
+  return { inFlight: geminiGate.inFlight, max: geminiGate.max, waiting: geminiGate.waiters.length };
+}
+
+/**
+ * Simple in-flight request coalescing. When many users trigger the same
+ * expensive cacheable operation at once, only one upstream call runs.
+ */
+const inflightCoalesce = new Map<string, Promise<unknown>>();
+export async function coalesceInflight<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const existing = inflightCoalesce.get(key) as Promise<T> | undefined;
+  if (existing) {
+    haState.deduplicatedRequestsCount += 1;
+    return existing;
+  }
+  const p = fn().finally(() => {
+    if (inflightCoalesce.get(key) === p) inflightCoalesce.delete(key);
+  });
+  inflightCoalesce.set(key, p as Promise<unknown>);
+  return p;
 }

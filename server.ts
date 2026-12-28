@@ -76,8 +76,12 @@ import {
 import { runIndependent100Benchmark } from './src/lib/benchmarkSuite.ts';
 import {
   acquireQueueSlot,
+  acquireGeminiSlot,
   checkIdempotencyCache,
+  coalesceInflight,
   executeWithModelFailover,
+  getCachedAiResponse,
+  getGeminiGateSnapshot,
   getHaTelemetrySnapshot,
   recordActiveClient,
   recordHealthProbe,
@@ -86,6 +90,7 @@ import {
   releaseInstance,
   runHaChaosTestSuite,
   selectHealthyInstance,
+  setCachedAiResponse,
   storeIdempotencyCache,
 } from './src/lib/haEngine.ts';
 import {
@@ -131,6 +136,31 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+
+// --- High-traffic / emergency controls (free, env-tunable) ---
+const HIGH_TRAFFIC_MODE =
+  process.env.SASA_HIGH_TRAFFIC_MODE === '1' ||
+  process.env.SASA_HIGH_TRAFFIC_MODE === 'true';
+const DISABLE_HEAVY_FEATURES =
+  HIGH_TRAFFIC_MODE ||
+  process.env.SASA_DISABLE_HEAVY === '1' ||
+  process.env.SASA_DISABLE_HEAVY === 'true';
+const HEAVY_FEATURE_MESSAGE =
+  'تم تفعيل وضع الضغط العالي مؤقتاً للحفاظ على استقرار الخدمة. هذه الميزة الثقيلة موقوفة مؤقتاً، بينما المحادثة الأساسية تعمل. جرّب لاحقاً.';
+
+function isHighTrafficMode(): boolean {
+  return HIGH_TRAFFIC_MODE;
+}
+function heavyFeaturesDisabled(): boolean {
+  return DISABLE_HEAVY_FEATURES;
+}
+function sendHeavyFeatureBlocked(res: express.Response): void {
+  res.status(503).json({
+    error: HEAVY_FEATURE_MESSAGE,
+    code: 'HIGH_TRAFFIC_MODE',
+    highTrafficMode: true,
+  });
+}
 
 let cachedAi: GoogleGenAI | null = null;
 let cachedDesignAi: GoogleGenAI | null = null;
@@ -362,6 +392,14 @@ function parseGeminiError(err: unknown): { status: number; message: string; code
     };
   }
 
+  if (raw === 'GEMINI_OVERLOAD' || raw === 'BACKPRESSURE_OVERLOAD') {
+    return {
+      status: 503,
+      code: 'OVERLOADED',
+      message: 'الخادم يشهد ضغط زيارات مرتفع حالياً. تمت حماية الخدمة من التعطل، يرجى إعادة المحاولة بعد لحظات.',
+    };
+  }
+
   if (statusFromErr === 403 || raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID')) {
     return {
       status: statusFromErr === 403 ? 403 : 400,
@@ -513,10 +551,14 @@ async function startServer() {
       } else {
         bucket.count += 1;
         if (bucket.count > bucketLimit) {
-          res.setHeader('Retry-After', '5');
+          const retryAfterSec = Math.max(2, Math.ceil((bucket.resetAt - now) / 1000));
+          res.setHeader('Retry-After', String(retryAfterSec));
+          res.setHeader('X-RateLimit-Limit', String(bucketLimit));
+          res.setHeader('X-RateLimit-Remaining', '0');
           res.status(429).json({
-            error: 'تم تجاوز الحد المسموح للطلبات في الدقيقة (Rate Limit). يرجى الانتظار لحظات.',
+            error: 'تم تجاوز الحد المسموح للطلبات مؤقتاً بسبب ضغط الزيارات. حاول مرة أخرى بعد لحظات.',
             code: 'RATE_LIMITED',
+            retryAfterSec,
           });
           return;
         }
@@ -667,24 +709,51 @@ async function startServer() {
     next();
   };
 
+  app.get('/api/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
+    res.json({
+      ok: true,
+      service: 'sasa-ai-studio',
+      highTrafficMode: isHighTrafficMode(),
+      heavyFeaturesDisabled: heavyFeaturesDisabled(),
+      gemini: getGeminiGateSnapshot(),
+      timestamp: Date.now(),
+    });
+  });
+
+  let lastHealthResult: { at: number; payload: any } | null = null;
   app.get('/api/health', async (_req, res) => {
+    // Serve a short-lived cached health result to absorb probe/traffic storms.
+    if (lastHealthResult && Date.now() - lastHealthResult.at < 5_000) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(lastHealthResult.payload);
+      return;
+    }
+
     let dbConnected = false;
     try {
-      await withDbRetry(() => db.execute(sql`SELECT 1`), 2);
+      await Promise.race([
+        withDbRetry(() => db.execute(sql`SELECT 1`), 1),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('DB_HEALTH_TIMEOUT')), 2_500)),
+      ]);
       dbConnected = true;
     } catch {
       dbConnected = false;
     }
     recordHealthProbe(dbConnected);
     const snap = getHaTelemetrySnapshot(dbConnected);
-    res.json({
-      ok: dbConnected,
+    const payload = {
+      ok: true, // service process is up; db status reported separately
       dbConnected,
       service: 'sasa-ai-studio',
       replicas: snap.autoScaler.currentReplicas,
       availabilityPercent: snap.measuredAvailabilityPercent,
+      gemini: getGeminiGateSnapshot(),
       timestamp: Date.now(),
-    });
+    };
+    lastHealthResult = { at: Date.now(), payload };
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(payload);
   });
 
   function normalizeArabicDigits(input: string): string {
@@ -1056,25 +1125,48 @@ async function startServer() {
         res.status(400).json({ error: `تم رفض النص أمنياً (${stss.flags.join(', ')})` });
         return;
       }
+
+      const cacheKey = `enhance:${workMode}:${crypto.createHash('sha1').update(clean.slice(0, 4000)).digest('hex')}`;
+      const cached = getCachedAiResponse<{ enhancedPrompt: string }>(cacheKey);
+      if (cached) { res.json(cached); return; }
+
       const ai = getAI();
-      const response = await executeWithModelFailover<string>({
-        primaryModel: 'gemini-3.5-flash-lite',
-        fallbackModels: ['gemini-4-hydrogen'],
-        isTransientError: isFallbackEligibleError,
-        runner: async (model) => {
-          const out = await ai.models.generateContent({
-            model,
-            contents: `أعد صياغة الطلب التالي ليصبح أمراً هندسياً/إبداعياً شديد الوضوح والدقة والاحترافية باللغة العربية (بدون مقدمات أو شرح، أعد فقط النص المحسّن الجاهز للإرسال مباشرة):
-الوضع: ${workMode === 'plan' ? 'التخطيط والتحليل المعماري العميق' : 'البناء والتنفيذ الكامل بدون اختصار'}
-الطلب الأولي: ${clean.slice(0, 4000)}`,
-            config: { temperature: 0.3 },
+      const response = await coalesceInflight(cacheKey, async () => {
+        let release: (() => void) | null = null;
+        try {
+          release = await acquireGeminiSlot(8_000);
+        } catch {
+          return { enhancedPrompt: clean, _overloaded: true as const };
+        }
+        try {
+          const out = await executeWithModelFailover<string>({
+            primaryModel: 'gemini-3.5-flash-lite',
+            fallbackModels: ['gemini-4-hydrogen'],
+            isTransientError: isFallbackEligibleError,
+            runner: async (model) => {
+              const result = await ai.models.generateContent({
+                model,
+                contents: `أعد صياغة الطلب التالي ليصبح برومتاً هندسياً/ابتداعياً شديد الوضوح والدقة والاحترافية باللغة العربية (بدون مقدمات أو شرح، أعد فقط النص المحسّن الجاهز للإرسال مباشرة):\nالوضع: ${workMode === 'plan' ? 'التخطيط والتحليل المعماري العميق' : 'البناء والتنفيذ الكامل بدون اختصار'}\nالطلب الأولي: ${clean.slice(0, 4000)}`,
+                config: { temperature: 0.3 },
+              });
+              return (result.text || clean).trim();
+            },
           });
-          return (out.text || clean).trim();
-        },
+          return { enhancedPrompt: out.result || clean };
+        } finally {
+          release?.();
+        }
       });
-      res.json({ enhancedPrompt: response.result || clean });
+
+      if ((response as { _overloaded?: boolean })._overloaded) {
+        res.status(503).json({ error: 'ضغط مرتفع حالياً، حاول بعد لحظات.', code: 'OVERLOADED', enhancedPrompt: clean });
+        return;
+      }
+      setCachedAiResponse(cacheKey, response, 90_000);
+      res.json(response);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'تعذر تحسين الصياغة.' });
+      const parsed = parseGeminiError(err);
+      res.status(parsed.status).json({ error: parsed.message, code: parsed.code, enhancedPrompt: '' });
     }
   });
 
@@ -1458,6 +1550,19 @@ ${workModeDirective}
       const originalSendDelta = sendEvent;
       void originalSendDelta;
 
+      let releaseGemini: (() => void) | null = null;
+      try {
+        releaseGemini = await acquireGeminiSlot(15_000);
+      } catch {
+        sendEvent({
+          type: 'error',
+          message: 'الخادم يشهد ضغط زيارات مرتفع حالياً. يرجى إعادة المحاولة بعد لحظات قليلة.',
+          code: 'OVERLOADED',
+        });
+        res.end();
+        return;
+      }
+
       const consumeStreamWithStss = async (
         targetModel: string,
         targetConfig: Record<string, unknown>,
@@ -1529,6 +1634,7 @@ ${workModeDirective}
       let lastStreamErr: unknown = null;
       let streamSucceeded = false;
 
+      try {
       for (let cIdx = 0; cIdx < streamCandidates.length && !streamSucceeded; cIdx++) {
         const candidate = streamCandidates[cIdx];
         const maxAttempts = cIdx === 0 ? 2 : 2;
@@ -1563,6 +1669,10 @@ ${workModeDirective}
 
       if (!streamSucceeded && lastStreamErr) {
         throw lastStreamErr;
+      }
+      } finally {
+        releaseGemini?.();
+        releaseGemini = null;
       }
 
       if (sourcesMap.size > 0) {
@@ -1644,6 +1754,7 @@ ${workModeDirective}
 
   // 3. Image Generation & Editing Endpoint
   app.post('/api/images/generate', async (req, res) => {
+    if (heavyFeaturesDisabled()) { sendHeavyFeatureBlocked(res); return; }
     try {
       const {
         prompt,
@@ -1744,6 +1855,7 @@ ${workModeDirective}
 
   // 4. Video Generation, Animation, Editing & Extension Endpoint (Omni Flash)
   app.post('/api/videos/generate', async (req, res) => {
+    if (heavyFeaturesDisabled()) { sendHeavyFeatureBlocked(res); return; }
     try {
       const {
         prompt,
@@ -1835,6 +1947,7 @@ ${workModeDirective}
 
   // 5. Text-to-Speech (Single & Dual-Speaker Podcast via gemini-3.8 TTS on v1beta)
   app.post('/api/audio/tts', async (req, res) => {
+    if (heavyFeaturesDisabled()) { sendHeavyFeatureBlocked(res); return; }
     try {
       const {
         text,
@@ -2145,6 +2258,7 @@ ${rawOutput.slice(0, 6000)}
 
   // 7. Music Generation Endpoint (Lyria 3)
   app.post('/api/music/generate', async (req, res) => {
+    if (heavyFeaturesDisabled()) { sendHeavyFeatureBlocked(res); return; }
     try {
       const {
         prompt,
@@ -2290,6 +2404,7 @@ ${rawOutput.slice(0, 6000)}
 
   // 9. Free-Tier Fast Animated Video Storyboard + Suggestions
   app.post('/api/videos/scene-free', async (req, res) => {
+    if (heavyFeaturesDisabled()) { sendHeavyFeatureBlocked(res); return; }
     try {
       const { prompt, durationSeconds = 8 } = req.body as {
         prompt?: string;
@@ -2393,6 +2508,7 @@ ${rawOutput.slice(0, 6000)}
 
   // 9b. Free-Tier Multi-Shot Cinematic Keyframe Illustrations (Batched single call -> 3 SVGs)
   app.post('/api/videos/keyframes-free', async (req, res) => {
+    if (heavyFeaturesDisabled()) { sendHeavyFeatureBlocked(res); return; }
     try {
       const {
         shotPrompts,
@@ -2451,6 +2567,7 @@ Palette: sky ${bgTop}, bottom ${bgBottom}, accent ${accent}, highlight ${seconda
 
   // 10. Free-Tier Musical Composition Generator (gemini-4-hydrogen JSON -> Browser WebAudio WAV)
   app.post('/api/music/compose-free', async (req, res) => {
+    if (heavyFeaturesDisabled()) { sendHeavyFeatureBlocked(res); return; }
     try {
       const { prompt } = req.body as { prompt?: string };
       if (!prompt || !prompt.trim()) {
@@ -6087,6 +6204,7 @@ ${contextText}`
   });
 
   app.post('/api/agent/runs', optionalAuth, requireProAccess, async (req: AuthRequest, res) => {
+    if (heavyFeaturesDisabled()) { sendHeavyFeatureBlocked(res); return; }
     try {
       const token = resolveGithubAgentToken(req);
       if (!token) {
@@ -6305,6 +6423,7 @@ ${contextText}`
   });
 
   app.post('/api/browser/session/:id/task', optionalAuth, async (req: AuthRequest, res) => {
+    if (heavyFeaturesDisabled()) { sendHeavyFeatureBlocked(res); return; }
     try {
       const { goal = '', startUrl } = (req.body || {}) as {
         goal?: string;
@@ -6430,8 +6549,22 @@ DOM Snapshot: ${JSON.stringify(domState || {}).slice(0, 5000)}`,
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        maxAge: '1h',
+        etag: true,
+        lastModified: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (/\.(?:js|css|woff2?|png|jpg|jpeg|gif|svg|webp|ico)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
